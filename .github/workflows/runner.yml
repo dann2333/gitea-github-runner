@@ -1,0 +1,182 @@
+name: Ephemeral Gitea Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Target GitHub Actions runner
+        required: true
+        default: ubuntu-latest
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - windows-latest
+          - macos-latest
+
+jobs:
+  run-gitea-job:
+    name: Gitea Runner (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      GITEA_RUNNER_VERSION: "6.2.1"
+      PICKUP_TIMEOUT_SECONDS: "180"
+    steps:
+      - name: Run ephemeral gitea-runner (Unix)
+        if: runner.os != 'Windows'
+        env:
+          GITEA_INSTANCE_URL: ${{ secrets.GITEA_INSTANCE_URL }}
+          GITEA_RUNNER_TOKEN: ${{ secrets.GITEA_RUNNER_TOKEN }}
+          TARGET_RUNNER: ${{ inputs.runner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$GITEA_INSTANCE_URL" ] || [ -z "$GITEA_RUNNER_TOKEN" ]; then
+            echo "Missing GITEA_INSTANCE_URL or GITEA_RUNNER_TOKEN secret." >&2
+            exit 1
+          fi
+
+          case "${{ runner.os }}:${{ runner.arch }}" in
+            Linux:X64)
+              ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-linux-amd64"
+              LABELS="ubuntu-latest:docker://node:22-bookworm,ubuntu-latest-host:host"
+              ;;
+            Linux:ARM64)
+              ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-linux-arm64"
+              LABELS="ubuntu-24.04-arm:docker://node:22-bookworm,ubuntu-24.04-arm-host:host"
+              ;;
+            macOS:ARM64)
+              ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-darwin-arm64"
+              LABELS="macos-latest:host"
+              ;;
+            macOS:X64)
+              ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-darwin-amd64"
+              LABELS="macos-latest:host"
+              ;;
+            *)
+              echo "Unsupported runner: ${{ runner.os }}/${{ runner.arch }}" >&2
+              exit 1
+              ;;
+          esac
+
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          cd "$WORKDIR"
+
+          DOWNLOAD_HOST="gitea.com"
+          curl -fsSL --retry 5 -o gitea-runner \
+            "https://${DOWNLOAD_HOST}/gitea/runner/releases/download/v${GITEA_RUNNER_VERSION}/${ASSET}"
+          chmod +x gitea-runner
+
+          ./gitea-runner register \
+            --no-interactive \
+            --ephemeral \
+            --instance "$GITEA_INSTANCE_URL" \
+            --token "$GITEA_RUNNER_TOKEN" \
+            --name "gh-${TARGET_RUNNER}-${GITHUB_RUN_ID}" \
+            --labels "$LABELS"
+
+          : > runner.log
+          ./gitea-runner daemon --once > runner.log 2>&1 &
+          RUNNER_PID=$!
+
+          tail -n +1 -f runner.log --pid="$RUNNER_PID" 2>/dev/null &
+          TAIL_PID=$!
+
+          elapsed=0
+          picked_up=0
+          while kill -0 "$RUNNER_PID" 2>/dev/null; do
+            if grep -qiE "received task|task [0-9]+|running" runner.log 2>/dev/null; then
+              picked_up=1
+              break
+            fi
+            if [ "$elapsed" -ge "$PICKUP_TIMEOUT_SECONDS" ]; then
+              echo "No Gitea job picked up within ${PICKUP_TIMEOUT_SECONDS}s; stopping idle runner."
+              kill "$RUNNER_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+            elapsed=$((elapsed + 5))
+          done
+
+          set +e
+          wait "$RUNNER_PID"
+          STATUS=$?
+          set -e
+          kill "$TAIL_PID" 2>/dev/null || true
+
+          if [ "$picked_up" -eq 0 ] && [ "$STATUS" -ne 0 ]; then
+            echo "Idle runner exited after pickup timeout."
+            exit 0
+          fi
+          exit "$STATUS"
+
+      - name: Run ephemeral gitea-runner (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GITEA_INSTANCE_URL: ${{ secrets.GITEA_INSTANCE_URL }}
+          GITEA_RUNNER_TOKEN: ${{ secrets.GITEA_RUNNER_TOKEN }}
+          TARGET_RUNNER: ${{ inputs.runner }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrEmpty($env:GITEA_INSTANCE_URL) -or [string]::IsNullOrEmpty($env:GITEA_RUNNER_TOKEN)) {
+            Write-Error "Missing GITEA_INSTANCE_URL or GITEA_RUNNER_TOKEN secret."
+            exit 1
+          }
+
+          $asset = "gitea-runner-$($env:GITEA_RUNNER_VERSION)-windows-amd64.exe"
+          $workdir = Join-Path $env:RUNNER_TEMP "gitea-runner-$($env:GITHUB_RUN_ID)"
+          New-Item -ItemType Directory -Force -Path $workdir | Out-Null
+          Set-Location $workdir
+
+          $exe = Join-Path $workdir "gitea-runner.exe"
+          $downloadHost = "gitea.com"
+          $url = "https://$downloadHost/gitea/runner/releases/download/v$($env:GITEA_RUNNER_VERSION)/$asset"
+          curl.exe -fsSL --retry 5 -o $exe $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $exe register `
+            --no-interactive `
+            --ephemeral `
+            --instance $env:GITEA_INSTANCE_URL `
+            --token $env:GITEA_RUNNER_TOKEN `
+            --name "gh-$($env:TARGET_RUNNER)-$($env:GITHUB_RUN_ID)" `
+            --labels "windows-latest:host"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $outLog = Join-Path $workdir "runner.out.log"
+          $errLog = Join-Path $workdir "runner.err.log"
+          $proc = Start-Process -FilePath $exe -ArgumentList "daemon", "--once" `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+
+          $timeout = [int]$env:PICKUP_TIMEOUT_SECONDS
+          $elapsed = 0
+          $pickedUp = $false
+          while (-not $proc.HasExited) {
+            $combined = ""
+            if (Test-Path $outLog) { $combined += Get-Content $outLog -Raw -ErrorAction SilentlyContinue }
+            if (Test-Path $errLog) { $combined += Get-Content $errLog -Raw -ErrorAction SilentlyContinue }
+            if ($combined -match "received task|task \d+|running") {
+              $pickedUp = $true
+              break
+            }
+            if ($elapsed -ge $timeout) {
+              Write-Host "No Gitea job picked up within ${timeout}s; stopping idle runner."
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              break
+            }
+            Start-Sleep -Seconds 5
+            $elapsed += 5
+          }
+
+          $proc.WaitForExit()
+          if (Test-Path $outLog) { Get-Content $outLog }
+          if (Test-Path $errLog) { Get-Content $errLog }
+
+          if (-not $pickedUp -and $proc.ExitCode -ne 0) {
+            Write-Host "Idle runner exited after pickup timeout."
+            exit 0
+          }
+          exit $proc.ExitCode
