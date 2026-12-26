@@ -18,8 +18,10 @@ Configure these in **Settings -> Secrets and variables -> Actions**:
 | `windows-latest` | `windows-latest` (x86_64) | `windows-latest` | Host (`windows-latest:host`) |
 | `macos-latest` | `macos-latest` (arm64) | `macos-latest` | Host (`macos-latest:host`) |
 
-## Behavior
+## Behavior & Guardrails
 
-- Registers a single-use runner with `gitea-runner register --ephemeral` and runs `gitea-runner daemon --once`.
-- Exits automatically after completing 1 job.
-- Includes a `180s` pickup timeout guard so if a queued Gitea job is cancelled before the runner connects, the GitHub runner exits cleanly instead of idling for 6 hours.
+- Verifies the downloaded `gitea-runner` binary SHA256 against the official `checksums.txt` before execution.
+- Runs with `permissions: {}`, `timeout-minutes: 60`, and per-runner `concurrency` (`cancel-in-progress: false`) to prevent duplicate hangs and accidental runaway runs.
+- Registers a single-use runner with `gitea-runner register --ephemeral` and runs `gitea-runner daemon --once`, exiting after 1 job.
+- Uses a `180s` idle pickup timeout matching exact task-start log lines (`task started|received task`) so startup/shutdown lines containing `running` do not defeat the timeout.
+- Streams logs live on Linux, macOS (portable `tail -f`), and Windows, and terminates idle runners cleanly (`SIGTERM` then `SIGKILL` on Unix; `taskkill /T /F` on Windows).
