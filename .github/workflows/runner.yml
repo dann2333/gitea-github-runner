@@ -20,7 +20,6 @@ jobs:
   run-gitea-job:
     name: Gitea Runner (${{ inputs.runner }})
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
     env:
       GITEA_RUNNER_VERSION: "6.2.1"
       PICKUP_TIMEOUT_SECONDS: "180"
