@@ -23,5 +23,6 @@ Configure these in **Settings -> Secrets and variables -> Actions**:
 - Verifies the downloaded `gitea-runner` binary SHA256 against the official `checksums.txt` before execution.
 - Runs with `permissions: {}` and `timeout-minutes: 60` to prevent accidental runaway runs without blocking parallel jobs.
 - Registers a single-use runner with `gitea-runner register --ephemeral` and runs `gitea-runner daemon --once`, exiting after 1 job.
-- Uses a `180s` idle pickup timeout matching task-pickup log lines (`task <id> repo is`, `task started`, or `received task`) so startup/shutdown lines containing `running` do not defeat the timeout.
-- Streams logs live on Linux, macOS (portable `tail -f`), and Windows, cleans up its temp directory on exit, and terminates idle runners cleanly (`SIGTERM` then `SIGKILL` on Unix; `taskkill /T /F` on Windows).
+- Uses a `180s` idle pickup timeout matching task-pickup log lines (`task <id> repo is`, `task started`, or `received task`); exits `0` when truly idle, or `1` if upstream errors occurred before pickup.
+- Includes a post-pickup upstream disconnect guard (`UPSTREAM_FAIL_TIMEOUT_SECONDS=300`, gap reset `360s`, requires ≥ 2 errors) so WAF/network outages abort cleanly with exit `1` instead of waiting until the 60-minute cap.
+- Keeps raw `gitea-runner` logs local to the temp directory and prints only sanitized lifecycle milestones and fixed error hints (`HTTP-403`, `timeout`, `UpdateLog`, etc.), so Gitea repo/job names, URLs, and server IPs never appear in public GitHub Actions logs.

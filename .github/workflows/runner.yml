@@ -24,6 +24,8 @@ jobs:
     env:
       GITEA_RUNNER_VERSION: "6.2.1"
       PICKUP_TIMEOUT_SECONDS: "180"
+      UPSTREAM_FAIL_TIMEOUT_SECONDS: "300"
+      UPSTREAM_FAIL_GAP_RESET_SECONDS: "360"
     steps:
       - name: Run ephemeral gitea-runner (Unix)
         if: runner.os != 'Windows'
@@ -64,19 +66,50 @@ jobs:
 
           WORKDIR="$(mktemp -d)"
           RUNNER_PID=""
-          TAIL_PID=""
-          cleanup() {
-            if [ -n "$TAIL_PID" ] && kill -0 "$TAIL_PID" 2>/dev/null; then
-              kill "$TAIL_PID" 2>/dev/null || true
+          stop_runner() {
+            local pid="$1"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+              return 0
             fi
+            kill -TERM "$pid" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+              kill -0 "$pid" 2>/dev/null || return 0
+              sleep 1
+            done
+            echo "Runner did not exit after SIGTERM; sending SIGKILL."
+            kill -KILL "$pid" 2>/dev/null || true
+          }
+          cleanup() {
             if [ -n "$RUNNER_PID" ] && kill -0 "$RUNNER_PID" 2>/dev/null; then
               kill -TERM "$RUNNER_PID" 2>/dev/null || true
             fi
             rm -rf "$WORKDIR"
           }
+          report_error_hints() {
+            local log_file="$1"
+            local hints=()
+            if [ ! -f "$log_file" ]; then
+              return 0
+            fi
+            if grep -qi "403 Forbidden" "$log_file"; then hints+=("HTTP-403"); fi
+            if grep -qi "401 Unauthorized" "$log_file"; then hints+=("HTTP-401"); fi
+            if grep -qi "404 Not Found" "$log_file"; then hints+=("HTTP-404"); fi
+            if grep -qiE "connection timed out|deadline_exceeded|Client\.Timeout" "$log_file"; then hints+=("timeout"); fi
+            if grep -qi "connection refused" "$log_file"; then hints+=("connection-refused"); fi
+            if grep -qi "no such host" "$log_file"; then hints+=("dns-error"); fi
+            if grep -qiE "x509:|certificate|tls:" "$log_file"; then hints+=("tls-error"); fi
+            if grep -qi "UpdateLog error" "$log_file"; then hints+=("UpdateLog"); fi
+            if grep -qi "UpdateTask error" "$log_file"; then hints+=("UpdateTask"); fi
+            if grep -qi "FetchTask error" "$log_file"; then hints+=("FetchTask"); fi
+            if grep -qi "artifact service forward" "$log_file"; then hints+=("artifact"); fi
+            if [ "${#hints[@]}" -gt 0 ]; then
+              echo "Error hints: ${hints[*]}"
+            fi
+          }
           trap cleanup EXIT
           cd "$WORKDIR"
 
+          echo "Downloading gitea-runner v${GITEA_RUNNER_VERSION}..."
           BASE_URL="https://gitea.com/gitea/runner/releases/download/v${GITEA_RUNNER_VERSION}"
           curl -fsSL --retry 5 -o "$ASSET" "${BASE_URL}/${ASSET}"
           curl -fsSL --retry 5 -o checksums.txt "${BASE_URL}/checksums.txt"
@@ -98,50 +131,90 @@ jobs:
             echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
             exit 1
           fi
+          echo "SHA256 verified."
           mv "$ASSET" gitea-runner
           chmod +x gitea-runner
 
+          echo "Registering ephemeral runner..."
+          set +e
           ./gitea-runner register \
             --no-interactive \
             --ephemeral \
             --instance "$GITEA_INSTANCE_URL" \
             --token "$GITEA_RUNNER_TOKEN" \
             --name "gh-${TARGET_RUNNER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --labels "$LABELS"
+            --labels "$LABELS" > register.log 2>&1
+          REG_STATUS=$?
+          set -e
+          if [ "$REG_STATUS" -ne 0 ]; then
+            echo "Runner registration failed (exit ${REG_STATUS})." >&2
+            report_error_hints register.log >&2
+            exit "$REG_STATUS"
+          fi
+          echo "Runner registered."
 
+          # Keep raw runner output strictly local so repo/job names, URLs, and server IPs never enter public logs.
           : > runner.log
           ./gitea-runner daemon --once > runner.log 2>&1 &
           RUNNER_PID=$!
+          echo "Daemon started; waiting for task (pickup timeout: ${PICKUP_TIMEOUT_SECONDS}s)."
 
-          # Portable log tailing for both GNU/Linux and macOS BSD tail (no --pid flag).
-          tail -n +1 -f runner.log &
-          TAIL_PID=$!
+          PICKUP_PATTERN="task [0-9]+ repo is|task started|received task"
+          UPSTREAM_ERROR_PATTERN="UpdateLog error|UpdateTask error|FetchTask error|artifact service forward.*(timed out|refused)|failed to run task"
 
           elapsed=0
           picked_up=0
           timed_out=0
+          upstream_failed=0
+          prev_err_count=0
+          streak_err_count=0
+          first_err_at=0
+          last_err_at=0
+
           while kill -0 "$RUNNER_PID" 2>/dev/null; do
-            # gitea-runner logs "task <id> repo is ..."; also keep task started/received task.
-            if grep -qiE "task [0-9]+ repo is|task started|received task" runner.log 2>/dev/null; then
+            now="$(date +%s)"
+            if [ "$picked_up" -eq 0 ] && grep -qiE "$PICKUP_PATTERN" runner.log 2>/dev/null; then
               picked_up=1
-              break
+              echo "Task picked up."
             fi
-            if [ "$elapsed" -ge "$PICKUP_TIMEOUT_SECONDS" ]; then
+
+            err_count="$(grep -ciE "$UPSTREAM_ERROR_PATTERN" runner.log 2>/dev/null || true)"
+            err_count="${err_count:-0}"
+            if [ "$err_count" -gt "$prev_err_count" ]; then
+              delta=$((err_count - prev_err_count))
+              if [ "$first_err_at" -eq 0 ] || [ $((now - last_err_at)) -gt "$UPSTREAM_FAIL_GAP_RESET_SECONDS" ]; then
+                first_err_at="$now"
+                streak_err_count="$delta"
+              else
+                streak_err_count=$((streak_err_count + delta))
+              fi
+              last_err_at="$now"
+              prev_err_count="$err_count"
+              err_window=$((now - first_err_at))
+              echo "Upstream error detected (count=${streak_err_count}, window=${err_window}s)."
+              report_error_hints runner.log
+              if [ "$picked_up" -eq 1 ] && [ "$streak_err_count" -ge 2 ] && [ "$err_window" -ge "$UPSTREAM_FAIL_TIMEOUT_SECONDS" ]; then
+                echo "Upstream unreachable for ${err_window}s across ${streak_err_count} errors; stopping runner."
+                upstream_failed=1
+                stop_runner "$RUNNER_PID"
+                break
+              fi
+            fi
+
+            if [ "$picked_up" -eq 0 ] && [ "$elapsed" -ge "$PICKUP_TIMEOUT_SECONDS" ]; then
               echo "No Gitea job picked up within ${PICKUP_TIMEOUT_SECONDS}s; stopping idle runner."
               timed_out=1
-              kill -TERM "$RUNNER_PID" 2>/dev/null || true
-              for _ in $(seq 1 10); do
-                kill -0 "$RUNNER_PID" 2>/dev/null || break
-                sleep 1
-              done
-              if kill -0 "$RUNNER_PID" 2>/dev/null; then
-                echo "Idle runner did not exit after SIGTERM; sending SIGKILL."
-                kill -KILL "$RUNNER_PID" 2>/dev/null || true
-              fi
+              stop_runner "$RUNNER_PID"
               break
             fi
-            sleep 5
-            elapsed=$((elapsed + 5))
+
+            if [ "$picked_up" -eq 1 ]; then
+              sleep 10
+              elapsed=$((elapsed + 10))
+            else
+              sleep 5
+              elapsed=$((elapsed + 5))
+            fi
           done
 
           set +e
@@ -150,16 +223,24 @@ jobs:
           set -e
           RUNNER_PID=""
 
-          sleep 1
-          if [ -n "$TAIL_PID" ] && kill -0 "$TAIL_PID" 2>/dev/null; then
-            kill "$TAIL_PID" 2>/dev/null || true
-            wait "$TAIL_PID" 2>/dev/null || true
+          if [ "$upstream_failed" -eq 1 ]; then
+            echo "Runner aborted due to persistent upstream errors." >&2
+            exit 1
           fi
-          TAIL_PID=""
-
           if [ "$timed_out" -eq 1 ] && [ "$picked_up" -eq 0 ]; then
+            if [ "$prev_err_count" -gt 0 ]; then
+              echo "Pickup timed out with upstream errors." >&2
+              report_error_hints runner.log >&2
+              exit 1
+            fi
             echo "Idle runner exited after pickup timeout."
             exit 0
+          fi
+          if [ "$STATUS" -ne 0 ]; then
+            echo "Runner exited with status ${STATUS}." >&2
+            report_error_hints runner.log >&2
+          else
+            echo "Runner exited cleanly."
           fi
           exit "$STATUS"
 
@@ -180,10 +261,59 @@ jobs:
           $asset = "gitea-runner-$($env:GITEA_RUNNER_VERSION)-windows-amd64.exe"
           $workdir = Join-Path $env:RUNNER_TEMP "gitea-runner-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
           $proc = $null
+
+          function Read-NewLines([string]$path, [ref]$pos, [ref]$partial) {
+            if (-not (Test-Path $path)) { return @() }
+            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+              if ($fs.Length -le $pos.Value) { return @() }
+              $null = $fs.Seek($pos.Value, [System.IO.SeekOrigin]::Begin)
+              $sr = New-Object System.IO.StreamReader($fs)
+              $chunk = $sr.ReadToEnd()
+              $pos.Value = $fs.Position
+            } finally {
+              $fs.Dispose()
+            }
+            $combined = $partial.Value + $chunk
+            $parts = $combined -split "`r?`n"
+            if ($combined.EndsWith("`n")) {
+              $partial.Value = ""
+              return $parts[0..($parts.Length - 2)]
+            }
+            $partial.Value = $parts[$parts.Length - 1]
+            if ($parts.Length -le 1) { return @() }
+            return $parts[0..($parts.Length - 2)]
+          }
+
+          function Get-ErrorHints([string]$text) {
+            $hints = @()
+            if ($text -match "(?i)403 Forbidden") { $hints += "HTTP-403" }
+            if ($text -match "(?i)401 Unauthorized") { $hints += "HTTP-401" }
+            if ($text -match "(?i)404 Not Found") { $hints += "HTTP-404" }
+            if ($text -match "(?i)connection timed out|deadline_exceeded|Client\.Timeout") { $hints += "timeout" }
+            if ($text -match "(?i)connection refused") { $hints += "connection-refused" }
+            if ($text -match "(?i)no such host") { $hints += "dns-error" }
+            if ($text -match "(?i)x509:|certificate|tls:") { $hints += "tls-error" }
+            if ($text -match "(?i)UpdateLog error") { $hints += "UpdateLog" }
+            if ($text -match "(?i)UpdateTask error") { $hints += "UpdateTask" }
+            if ($text -match "(?i)FetchTask error") { $hints += "FetchTask" }
+            if ($text -match "(?i)artifact service forward") { $hints += "artifact" }
+            return $hints
+          }
+
+          function Report-FileHints([string[]]$paths) {
+            $content = ($paths | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Content $_ -Tail 200 -ErrorAction SilentlyContinue) -join "`n" }) -join "`n"
+            $hints = @(Get-ErrorHints $content)
+            if ($hints.Count -gt 0) {
+              Write-Host "Error hints: $($hints -join ' ')"
+            }
+          }
+
           try {
             New-Item -ItemType Directory -Force -Path $workdir | Out-Null
             Set-Location $workdir
 
+            Write-Host "Downloading gitea-runner v$($env:GITEA_RUNNER_VERSION)..."
             $baseUrl = "https://gitea.com/gitea/runner/releases/download/v$($env:GITEA_RUNNER_VERSION)"
             $exe = Join-Path $workdir "gitea-runner.exe"
             $checksums = Join-Path $workdir "checksums.txt"
@@ -205,16 +335,26 @@ jobs:
               Write-Error "SHA256 mismatch for ${asset}: expected ${expectedSha}, got ${actualSha}"
               exit 1
             }
+            Write-Host "SHA256 verified."
 
+            $regLog = Join-Path $workdir "register.log"
+            Write-Host "Registering ephemeral runner..."
             & $exe register `
               --no-interactive `
               --ephemeral `
               --instance $env:GITEA_INSTANCE_URL `
               --token $env:GITEA_RUNNER_TOKEN `
               --name "gh-$($env:TARGET_RUNNER)-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)" `
-              --labels "windows-latest:host"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              --labels "windows-latest:host" > $regLog 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $regExit = $LASTEXITCODE
+              Write-Host "Runner registration failed (exit $regExit)."
+              Report-FileHints @($regLog)
+              exit $regExit
+            }
+            Write-Host "Runner registered."
 
+            # Keep raw runner output strictly local so repo/job names, URLs, and server IPs never enter public logs.
             $outLog = Join-Path $workdir "runner.out.log"
             $errLog = Join-Path $workdir "runner.err.log"
             New-Item -ItemType File -Force -Path $outLog | Out-Null
@@ -223,64 +363,103 @@ jobs:
             $proc = Start-Process -FilePath $exe -ArgumentList "daemon", "--once" `
               -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
 
+            $pickupTimeout = [int]$env:PICKUP_TIMEOUT_SECONDS
+            $upstreamTimeout = [int]$env:UPSTREAM_FAIL_TIMEOUT_SECONDS
+            $gapReset = [int]$env:UPSTREAM_FAIL_GAP_RESET_SECONDS
+            $pickupPattern = "(?i)task \d+ repo is|task started|received task"
+            $upstreamPattern = "(?i)UpdateLog error|UpdateTask error|FetchTask error|artifact service forward.*(timed out|refused)|failed to run task"
+
+            Write-Host "Daemon started; waiting for task (pickup timeout: ${pickupTimeout}s)."
             $outPos = 0
             $errPos = 0
-            function Flush-NewLog([string]$path, [ref]$pos) {
-              if (-not (Test-Path $path)) { return "" }
-              $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-              try {
-                if ($fs.Length -le $pos.Value) { return "" }
-                $null = $fs.Seek($pos.Value, [System.IO.SeekOrigin]::Begin)
-                $sr = New-Object System.IO.StreamReader($fs)
-                $chunk = $sr.ReadToEnd()
-                $pos.Value = $fs.Position
-                if ($chunk) { Write-Host -NoNewline $chunk }
-                return $chunk
-              } finally {
-                $fs.Dispose()
-              }
-            }
-
-            $timeout = [int]$env:PICKUP_TIMEOUT_SECONDS
+            $outPartial = ""
+            $errPartial = ""
             $elapsed = 0
             $pickedUp = $false
             $timedOut = $false
-            $outTail = ""
-            $errTail = ""
-            $pickupPattern = "(?i)task \d+ repo is|task started|received task"
+            $upstreamFailed = $false
+            $totalErrCount = 0
+            $streakErrCount = 0
+            $firstErrAt = 0
+            $lastErrAt = 0
+
             while (-not $proc.HasExited) {
-              $outChunk = Flush-NewLog $outLog ([ref]$outPos)
-              $errChunk = Flush-NewLog $errLog ([ref]$errPos)
+              $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+              $newLines = @(Read-NewLines $outLog ([ref]$outPos) ([ref]$outPartial)) + @(Read-NewLines $errLog ([ref]$errPos) ([ref]$errPartial))
+
               if (-not $pickedUp) {
-                if ($outChunk) {
-                  $outTail += $outChunk
-                  if ($outTail.Length -gt 512) { $outTail = $outTail.Substring($outTail.Length - 512) }
-                }
-                if ($errChunk) {
-                  $errTail += $errChunk
-                  if ($errTail.Length -gt 512) { $errTail = $errTail.Substring($errTail.Length - 512) }
-                }
-                if (($outTail -match $pickupPattern) -or ($errTail -match $pickupPattern)) {
+                $checkText = ($newLines -join "`n") + "`n" + $outPartial + "`n" + $errPartial
+                if ($checkText -match $pickupPattern) {
                   $pickedUp = $true
+                  Write-Host "Task picked up."
                 }
               }
-              if (-not $pickedUp -and $elapsed -ge $timeout) {
-                Write-Host "No Gitea job picked up within ${timeout}s; terminating idle runner process tree."
+
+              $newErrs = @($newLines | Where-Object { $_ -and ($_ -match $upstreamPattern) })
+              if ($newErrs.Count -gt 0) {
+                $totalErrCount += $newErrs.Count
+                if ($firstErrAt -eq 0 -or ($now - $lastErrAt) -gt $gapReset) {
+                  $firstErrAt = $now
+                  $streakErrCount = $newErrs.Count
+                } else {
+                  $streakErrCount += $newErrs.Count
+                }
+                $lastErrAt = $now
+                $errWindow = $now - $firstErrAt
+                Write-Host "Upstream error detected (count=$streakErrCount, window=${errWindow}s)."
+                $hints = @(Get-ErrorHints ($newErrs -join "`n"))
+                if ($hints.Count -gt 0) {
+                  Write-Host "Error hints: $($hints -join ' ')"
+                }
+                if ($pickedUp -and $streakErrCount -ge 2 -and $errWindow -ge $upstreamTimeout) {
+                  Write-Host "Upstream unreachable for ${errWindow}s across $streakErrCount errors; terminating runner process tree."
+                  $upstreamFailed = $true
+                  cmd.exe /c "taskkill /PID $($proc.Id) /T /F >nul 2>&1"
+                  break
+                }
+              }
+
+              if (-not $pickedUp -and $elapsed -ge $pickupTimeout) {
+                Write-Host "No Gitea job picked up within ${pickupTimeout}s; terminating idle runner process tree."
                 $timedOut = $true
                 cmd.exe /c "taskkill /PID $($proc.Id) /T /F >nul 2>&1"
                 break
               }
-              Start-Sleep -Seconds 5
-              $elapsed += 5
+
+              if ($pickedUp) {
+                Start-Sleep -Seconds 10
+                $elapsed += 10
+              } else {
+                Start-Sleep -Seconds 5
+                $elapsed += 5
+              }
             }
 
             $proc.WaitForExit()
-            $null = Flush-NewLog $outLog ([ref]$outPos)
-            $null = Flush-NewLog $errLog ([ref]$errPos)
+            $finalLines = @(Read-NewLines $outLog ([ref]$outPos) ([ref]$outPartial)) + @(Read-NewLines $errLog ([ref]$errPos) ([ref]$errPartial))
+            if ($outPartial) { $finalLines += $outPartial }
+            if ($errPartial) { $finalLines += $errPartial }
+            $finalErrs = @($finalLines | Where-Object { $_ -and ($_ -match $upstreamPattern) })
+            $totalErrCount += $finalErrs.Count
 
+            if ($upstreamFailed) {
+              Write-Host "Runner aborted due to persistent upstream errors."
+              exit 1
+            }
             if ($timedOut -and -not $pickedUp) {
+              if ($totalErrCount -gt 0) {
+                Write-Host "Pickup timed out with upstream errors."
+                Report-FileHints @($outLog, $errLog)
+                exit 1
+              }
               Write-Host "Idle runner exited after pickup timeout."
               exit 0
+            }
+            if ($proc.ExitCode -ne 0) {
+              Write-Host "Runner exited with status $($proc.ExitCode)."
+              Report-FileHints @($outLog, $errLog)
+            } else {
+              Write-Host "Runner exited cleanly."
             }
             exit $proc.ExitCode
           } finally {
