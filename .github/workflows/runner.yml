@@ -43,11 +43,11 @@ jobs:
           case "${{ runner.os }}:${{ runner.arch }}" in
             Linux:X64)
               ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-linux-amd64"
-              LABELS="ubuntu-latest:docker://node:22-bookworm,ubuntu-latest-host:host"
+              LABELS="ubuntu-latest:host,ubuntu-latest-host:host"
               ;;
             Linux:ARM64)
               ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-linux-arm64"
-              LABELS="ubuntu-24.04-arm:docker://node:22-bookworm,ubuntu-24.04-arm-host:host"
+              LABELS="ubuntu-24.04-arm:host,ubuntu-24.04-arm-host:host"
               ;;
             macOS:ARM64)
               ASSET="gitea-runner-${GITEA_RUNNER_VERSION}-darwin-arm64"
@@ -150,6 +150,8 @@ jobs:
             report_error_hints register.log >&2
             exit "$REG_STATUS"
           fi
+          rm -f register.log
+          unset GITEA_RUNNER_TOKEN
           echo "Runner registered."
 
           # Keep raw runner output strictly local so repo/job names, URLs, and server IPs never enter public logs.
@@ -351,6 +353,8 @@ jobs:
               Report-FileHints @($regLog)
               exit $regExit
             }
+            Remove-Item -Force $regLog -ErrorAction SilentlyContinue
+            Remove-Item Env:GITEA_RUNNER_TOKEN -ErrorAction SilentlyContinue
             Write-Host "Runner registered."
 
             # Keep raw runner output strictly local so repo/job names, URLs, and server IPs never enter public logs.
