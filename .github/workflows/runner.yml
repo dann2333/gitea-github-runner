@@ -16,10 +16,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: gitea-runner-${{ inputs.runner }}
-  cancel-in-progress: false
-
 jobs:
   run-gitea-job:
     name: Gitea Runner (${{ inputs.runner }})
@@ -85,15 +81,18 @@ jobs:
           curl -fsSL --retry 5 -o "$ASSET" "${BASE_URL}/${ASSET}"
           curl -fsSL --retry 5 -o checksums.txt "${BASE_URL}/checksums.txt"
 
-          EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1; exit}' checksums.txt)"
-          if [ -z "$EXPECTED_SHA" ]; then
-            echo "Checksum entry not found for ${ASSET} in checksums.txt." >&2
+          EXPECTED_SHA="$(awk -v f="$ASSET" '
+            { sub(/\r$/, ""); name=$2 }
+            name == f || name == "*" f || name == "./" f || name == "*./" f { print tolower($1); exit }
+          ' checksums.txt)"
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Valid SHA256 checksum entry not found for ${ASSET} in checksums.txt." >&2
             exit 1
           fi
           if command -v sha256sum >/dev/null 2>&1; then
-            ACTUAL_SHA="$(sha256sum "$ASSET" | awk '{print $1}')"
+            ACTUAL_SHA="$(sha256sum "$ASSET" | awk '{print tolower($1)}')"
           else
-            ACTUAL_SHA="$(shasum -a 256 "$ASSET" | awk '{print $1}')"
+            ACTUAL_SHA="$(shasum -a 256 "$ASSET" | awk '{print tolower($1)}')"
           fi
           if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
             echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
@@ -107,7 +106,7 @@ jobs:
             --ephemeral \
             --instance "$GITEA_INSTANCE_URL" \
             --token "$GITEA_RUNNER_TOKEN" \
-            --name "gh-${TARGET_RUNNER}-${GITHUB_RUN_ID}" \
+            --name "gh-${TARGET_RUNNER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --labels "$LABELS"
 
           : > runner.log
@@ -122,8 +121,8 @@ jobs:
           picked_up=0
           timed_out=0
           while kill -0 "$RUNNER_PID" 2>/dev/null; do
-            # Match exact gitea-runner task-execution log lines (avoid generic "running").
-            if grep -qiE "task started|received task" runner.log 2>/dev/null; then
+            # gitea-runner logs "task <id> repo is ..."; also keep task started/received task.
+            if grep -qiE "task [0-9]+ repo is|task started|received task" runner.log 2>/dev/null; then
               picked_up=1
               break
             fi
@@ -179,91 +178,115 @@ jobs:
           }
 
           $asset = "gitea-runner-$($env:GITEA_RUNNER_VERSION)-windows-amd64.exe"
-          $workdir = Join-Path $env:RUNNER_TEMP "gitea-runner-$($env:GITHUB_RUN_ID)"
-          New-Item -ItemType Directory -Force -Path $workdir | Out-Null
-          Set-Location $workdir
+          $workdir = Join-Path $env:RUNNER_TEMP "gitea-runner-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          $proc = $null
+          try {
+            New-Item -ItemType Directory -Force -Path $workdir | Out-Null
+            Set-Location $workdir
 
-          $baseUrl = "https://gitea.com/gitea/runner/releases/download/v$($env:GITEA_RUNNER_VERSION)"
-          $exe = Join-Path $workdir "gitea-runner.exe"
-          $checksums = Join-Path $workdir "checksums.txt"
+            $baseUrl = "https://gitea.com/gitea/runner/releases/download/v$($env:GITEA_RUNNER_VERSION)"
+            $exe = Join-Path $workdir "gitea-runner.exe"
+            $checksums = Join-Path $workdir "checksums.txt"
 
-          curl.exe -fsSL --retry 5 -o $exe "$baseUrl/$asset"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          curl.exe -fsSL --retry 5 -o $checksums "$baseUrl/checksums.txt"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            curl.exe -fsSL --retry 5 -o $exe "$baseUrl/$asset"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            curl.exe -fsSL --retry 5 -o $checksums "$baseUrl/checksums.txt"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $expectedLine = Get-Content $checksums | Where-Object { $_ -match "\s+\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
-          if (-not $expectedLine) {
-            Write-Error "Checksum entry not found for $asset in checksums.txt."
-            exit 1
-          }
-          $expectedSha = ($expectedLine -split '\s+')[0].ToLowerInvariant()
-          $actualSha = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSha -ne $expectedSha) {
-            Write-Error "SHA256 mismatch for ${asset}: expected ${expectedSha}, got ${actualSha}"
-            exit 1
-          }
-
-          & $exe register `
-            --no-interactive `
-            --ephemeral `
-            --instance $env:GITEA_INSTANCE_URL `
-            --token $env:GITEA_RUNNER_TOKEN `
-            --name "gh-$($env:TARGET_RUNNER)-$($env:GITHUB_RUN_ID)" `
-            --labels "windows-latest:host"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $outLog = Join-Path $workdir "runner.out.log"
-          $errLog = Join-Path $workdir "runner.err.log"
-          New-Item -ItemType File -Force -Path $outLog | Out-Null
-          New-Item -ItemType File -Force -Path $errLog | Out-Null
-
-          $proc = Start-Process -FilePath $exe -ArgumentList "daemon", "--once" `
-            -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
-
-          $outPos = 0
-          $errPos = 0
-          function Flush-NewLog([string]$path, [ref]$pos) {
-            if (-not (Test-Path $path)) { return "" }
-            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-              if ($fs.Length -le $pos.Value) { return "" }
-              $null = $fs.Seek($pos.Value, [System.IO.SeekOrigin]::Begin)
-              $sr = New-Object System.IO.StreamReader($fs)
-              $chunk = $sr.ReadToEnd()
-              $pos.Value = $fs.Position
-              if ($chunk) { Write-Host -NoNewline $chunk }
-              return $chunk
-            } finally {
-              $fs.Dispose()
+            $shaPattern = "^([0-9a-fA-F]{64})\s+\*?(?:\./)?$([regex]::Escape($asset))$"
+            $expectedLine = Get-Content $checksums | Where-Object { $_ -match $shaPattern } | Select-Object -First 1
+            if (-not $expectedLine) {
+              Write-Error "Valid SHA256 checksum entry not found for $asset in checksums.txt."
+              exit 1
             }
-          }
-
-          $timeout = [int]$env:PICKUP_TIMEOUT_SECONDS
-          $elapsed = 0
-          $pickedUp = $false
-          $timedOut = $false
-          while (-not $proc.HasExited) {
-            $chunk = (Flush-NewLog $outLog ([ref]$outPos)) + (Flush-NewLog $errLog ([ref]$errPos))
-            if (-not $pickedUp -and ($chunk -match "(?i)task started|received task")) {
-              $pickedUp = $true
+            $expectedSha = ($expectedLine -split '\s+')[0].ToLowerInvariant()
+            $actualSha = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              Write-Error "SHA256 mismatch for ${asset}: expected ${expectedSha}, got ${actualSha}"
+              exit 1
             }
-            if (-not $pickedUp -and $elapsed -ge $timeout) {
-              Write-Host "No Gitea job picked up within ${timeout}s; terminating idle runner process tree."
-              $timedOut = $true
-              cmd.exe /c "taskkill /PID $($proc.Id) /T /F" | Out-Null
-              break
+
+            & $exe register `
+              --no-interactive `
+              --ephemeral `
+              --instance $env:GITEA_INSTANCE_URL `
+              --token $env:GITEA_RUNNER_TOKEN `
+              --name "gh-$($env:TARGET_RUNNER)-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)" `
+              --labels "windows-latest:host"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $outLog = Join-Path $workdir "runner.out.log"
+            $errLog = Join-Path $workdir "runner.err.log"
+            New-Item -ItemType File -Force -Path $outLog | Out-Null
+            New-Item -ItemType File -Force -Path $errLog | Out-Null
+
+            $proc = Start-Process -FilePath $exe -ArgumentList "daemon", "--once" `
+              -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+
+            $outPos = 0
+            $errPos = 0
+            function Flush-NewLog([string]$path, [ref]$pos) {
+              if (-not (Test-Path $path)) { return "" }
+              $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+              try {
+                if ($fs.Length -le $pos.Value) { return "" }
+                $null = $fs.Seek($pos.Value, [System.IO.SeekOrigin]::Begin)
+                $sr = New-Object System.IO.StreamReader($fs)
+                $chunk = $sr.ReadToEnd()
+                $pos.Value = $fs.Position
+                if ($chunk) { Write-Host -NoNewline $chunk }
+                return $chunk
+              } finally {
+                $fs.Dispose()
+              }
             }
-            Start-Sleep -Seconds 5
-            $elapsed += 5
-          }
 
-          $proc.WaitForExit()
-          $null = Flush-NewLog $outLog ([ref]$outPos)
-          $null = Flush-NewLog $errLog ([ref]$errPos)
+            $timeout = [int]$env:PICKUP_TIMEOUT_SECONDS
+            $elapsed = 0
+            $pickedUp = $false
+            $timedOut = $false
+            $outTail = ""
+            $errTail = ""
+            $pickupPattern = "(?i)task \d+ repo is|task started|received task"
+            while (-not $proc.HasExited) {
+              $outChunk = Flush-NewLog $outLog ([ref]$outPos)
+              $errChunk = Flush-NewLog $errLog ([ref]$errPos)
+              if (-not $pickedUp) {
+                if ($outChunk) {
+                  $outTail += $outChunk
+                  if ($outTail.Length -gt 512) { $outTail = $outTail.Substring($outTail.Length - 512) }
+                }
+                if ($errChunk) {
+                  $errTail += $errChunk
+                  if ($errTail.Length -gt 512) { $errTail = $errTail.Substring($errTail.Length - 512) }
+                }
+                if (($outTail -match $pickupPattern) -or ($errTail -match $pickupPattern)) {
+                  $pickedUp = $true
+                }
+              }
+              if (-not $pickedUp -and $elapsed -ge $timeout) {
+                Write-Host "No Gitea job picked up within ${timeout}s; terminating idle runner process tree."
+                $timedOut = $true
+                cmd.exe /c "taskkill /PID $($proc.Id) /T /F >nul 2>&1"
+                break
+              }
+              Start-Sleep -Seconds 5
+              $elapsed += 5
+            }
 
-          if ($timedOut -and -not $pickedUp) {
-            Write-Host "Idle runner exited after pickup timeout."
-            exit 0
+            $proc.WaitForExit()
+            $null = Flush-NewLog $outLog ([ref]$outPos)
+            $null = Flush-NewLog $errLog ([ref]$errPos)
+
+            if ($timedOut -and -not $pickedUp) {
+              Write-Host "Idle runner exited after pickup timeout."
+              exit 0
+            }
+            exit $proc.ExitCode
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              cmd.exe /c "taskkill /PID $($proc.Id) /T /F >nul 2>&1"
+            }
+            Set-Location $env:RUNNER_TEMP
+            Remove-Item -Recurse -Force $workdir -ErrorAction SilentlyContinue
           }
-          exit $proc.ExitCode
